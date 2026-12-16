@@ -26,7 +26,13 @@
     "plugins": [
       "expo-router",
       "expo-status-bar",
-      "expo-font"
+      "expo-font",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "TrailMap utilise votre position pour calculer la distance vers les sentiers et suivre vos randonnées."
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

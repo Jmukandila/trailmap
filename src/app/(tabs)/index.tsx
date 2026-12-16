@@ -8,13 +8,19 @@ import {
   Pressable,
   ScrollView,
   Keyboard,
+  ActivityIndicator,
+  Alert,
 } from 'react-native';
+import { useRouter } from 'expo-router';
 import { TRAILS_DATA } from '../../data/trails';
 import { TrailCard } from '../../components/TrailCard';
 import { EmptyState } from '../../components/EmptyState';
 import { TrailDifficulty } from '../../types/trail';
 import { theme } from '../../constants/theme';
 import { filterTrails, normalizeSearchText } from '../../utils/search';
+import { useWeather } from '../../context/WeatherContext';
+import { useTrailActivity } from '../../context/TrailActivityContext';
+import { formatTimer } from '../../utils/geo';
 import { Ionicons } from '@expo/vector-icons';
 
 interface DifficultyOption {
@@ -77,20 +83,65 @@ const CATEGORIES: CategoryOption[] = [
 const POPULAR_SEARCHES = ['Mont-Blanc', 'Calanques', 'Gavarnie', 'GR20', 'Volcans', 'Cascades'];
 
 export default function HomeScreen() {
+  const router = useRouter();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedDifficulty, setSelectedDifficulty] = useState<'Tous' | TrailDifficulty>('Tous');
   const [selectedCategory, setSelectedCategory] = useState<string>('Tous');
+  const [sortByDistance, setSortByDistance] = useState(false);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const inputRef = useRef<TextInput>(null);
 
-  // Filtrage robuste insensible à la casse, aux accents et aux séparateurs
+  const { isLoadingAll, refreshAllWeather } = useWeather();
+  const {
+    activeSession,
+    activeElapsedSeconds,
+    userCoords,
+    isLoadingLocation,
+    requestUserLocation,
+    getDistanceFromUserKm,
+  } = useTrailActivity();
+
+  const activeTrail = useMemo(
+    () => (activeSession ? TRAILS_DATA.find((t) => t.id === activeSession.trailId) : undefined),
+    [activeSession]
+  );
+
+  // Filtrage robuste + tri optionnel par distance réelle GPS
   const filteredTrails = useMemo(() => {
-    return filterTrails(TRAILS_DATA, {
+    const base = filterTrails(TRAILS_DATA, {
       searchQuery,
       difficulty: selectedDifficulty,
       category: selectedCategory,
     });
-  }, [searchQuery, selectedDifficulty, selectedCategory]);
+    if (sortByDistance && userCoords) {
+      return [...base].sort((a, b) => {
+        const da = getDistanceFromUserKm(a) ?? Number.MAX_SAFE_INTEGER;
+        const db = getDistanceFromUserKm(b) ?? Number.MAX_SAFE_INTEGER;
+        return da - db;
+      });
+    }
+    return base;
+  }, [searchQuery, selectedDifficulty, selectedCategory, sortByDistance, userCoords, getDistanceFromUserKm]);
+
+  const handleToggleSortDistance = async () => {
+    if (sortByDistance) {
+      setSortByDistance(false);
+      return;
+    }
+    if (userCoords) {
+      setSortByDistance(true);
+      return;
+    }
+    const coords = await requestUserLocation();
+    if (coords) {
+      setSortByDistance(true);
+    } else {
+      Alert.alert(
+        'Localisation indisponible',
+        'Activez la géolocalisation pour trier les sentiers selon votre position réelle.'
+      );
+    }
+  };
 
   const hasActiveFilters =
     searchQuery.trim().length > 0 ||
@@ -125,16 +176,73 @@ export default function HomeScreen() {
 
   const renderHeader = () => (
     <View style={styles.headerContainer}>
+      {/* Bannière randonnée en cours */}
+      {activeSession && activeTrail && (
+        <Pressable
+          style={styles.activeHikeBanner}
+          onPress={() =>
+            router.push({ pathname: '/trail/[id]', params: { id: activeTrail.id } })
+          }
+        >
+          <View style={styles.activeHikeLeft}>
+            <View style={styles.activePulseDot} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.activeHikeLabel}>
+                {activeSession.pausedAt ? 'Randonnée en pause' : 'Randonnée en cours'}
+              </Text>
+              <Text style={styles.activeHikeTitle} numberOfLines={1}>
+                {activeTrail.title}
+              </Text>
+            </View>
+          </View>
+          <View style={styles.activeHikeRight}>
+            <Text style={styles.activeHikeTimer}>{formatTimer(activeElapsedSeconds)}</Text>
+            <Ionicons name="chevron-forward" size={16} color={theme.colors.white} />
+          </View>
+        </Pressable>
+      )}
+
       {/* Intro Header */}
       <View style={styles.greetingRow}>
         <View style={styles.greetingTextContainer}>
           <Text style={styles.greetingTitle}>Prêt pour l’aventure ?</Text>
           <Text style={styles.greetingSubtitle}>
-            Découvre les plus beaux sentiers et massifs sauvages
+            Météo en direct et sentiers des plus beaux massifs
           </Text>
         </View>
-        <View style={styles.compassBadge}>
-          <Ionicons name="compass" size={26} color={theme.colors.primary} />
+        <View style={styles.headerActions}>
+          <Pressable
+            style={({ pressed }) => [
+              styles.headerActionBtn,
+              sortByDistance && styles.headerActionBtnActive,
+              pressed && { opacity: 0.8 },
+            ]}
+            onPress={handleToggleSortDistance}
+            hitSlop={6}
+            accessibilityLabel="Trier par proximité GPS"
+          >
+            {isLoadingLocation ? (
+              <ActivityIndicator size="small" color={theme.colors.primary} />
+            ) : (
+              <Ionicons
+                name={sortByDistance ? 'navigate' : 'navigate-outline'}
+                size={19}
+                color={sortByDistance ? theme.colors.white : theme.colors.primary}
+              />
+            )}
+          </Pressable>
+          <Pressable
+            style={({ pressed }) => [styles.headerActionBtn, pressed && { opacity: 0.8 }]}
+            onPress={() => refreshAllWeather(true)}
+            hitSlop={6}
+            accessibilityLabel="Actualiser la météo en direct"
+          >
+            {isLoadingAll ? (
+              <ActivityIndicator size="small" color={theme.colors.primary} />
+            ) : (
+              <Ionicons name="partly-sunny-outline" size={20} color={theme.colors.primary} />
+            )}
+          </Pressable>
         </View>
       </View>
 
@@ -507,6 +615,70 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#bbf7d0',
   },
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  headerActionBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: theme.colors.primaryLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: '#bbf7d0',
+  },
+  headerActionBtnActive: {
+    backgroundColor: theme.colors.primary,
+    borderColor: theme.colors.primaryDark,
+  },
+  activeHikeBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: theme.colors.primaryDark,
+    borderRadius: theme.radius.lg,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  activeHikeLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+    paddingRight: 8,
+  },
+  activePulseDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#4ade80',
+  },
+  activeHikeLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#bbf7d0',
+    textTransform: 'uppercase',
+  },
+  activeHikeTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: theme.colors.white,
+  },
+  activeHikeRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  activeHikeTimer: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: theme.colors.white,
+    fontVariant: ['tabular-nums'],
+  },
   searchBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -573,6 +745,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: theme.colors.textMuted,
     marginRight: 8,
+    flexShrink: 0,
   },
   suggestionsScroll: {
     gap: 6,

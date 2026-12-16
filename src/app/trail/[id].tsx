@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   View,
   Text,
@@ -6,9 +6,10 @@ import {
   ScrollView,
   Image,
   Pressable,
-  Share,
   Linking,
   Alert,
+  Modal,
+  TextInput,
 } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -18,6 +19,11 @@ import { DifficultyBadge } from '../../components/DifficultyBadge';
 import { ElevationChart } from '../../components/ElevationChart';
 import { WeatherCard } from '../../components/WeatherCard';
 import { useFavorites } from '../../context/FavoritesContext';
+import { useWeather } from '../../context/WeatherContext';
+import { useTrailActivity } from '../../context/TrailActivityContext';
+import { isWeatherFresh } from '../../services/weatherService';
+import { copyTrailLink, shareTrail } from '../../utils/share';
+import { formatTimer } from '../../utils/geo';
 import { Ionicons } from '@expo/vector-icons';
 
 export default function TrailDetailScreen() {
@@ -25,8 +31,43 @@ export default function TrailDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const { isFavorite, toggleFavorite } = useFavorites();
+  const { getWeatherForTrail, loadingTrailIds, refreshTrailWeather } = useWeather();
+  const {
+    activeSession,
+    activeElapsedSeconds,
+    gpsStatus,
+    startHike,
+    pauseHike,
+    resumeHike,
+    cancelHike,
+    finishHike,
+    isTrailOffline,
+    saveOfflineTrail,
+    removeOfflineTrail,
+    offlineTrails,
+    addReview,
+    getReviewsForTrail,
+    getTrailRatingSummary,
+    getDistanceFromUserKm,
+  } = useTrailActivity();
 
   const trail = TRAILS_DATA.find((item) => item.id === id);
+
+  const [finishModalVisible, setFinishModalVisible] = useState(false);
+  const [finishDistanceInput, setFinishDistanceInput] = useState('');
+  const [finishNoteInput, setFinishNoteInput] = useState('');
+
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewAuthor, setReviewAuthor] = useState('');
+  const [reviewComment, setReviewComment] = useState('');
+
+  useEffect(() => {
+    if (!trail) return;
+    const current = getWeatherForTrail(trail);
+    if (!isWeatherFresh(current)) {
+      refreshTrailWeather(trail);
+    }
+  }, [trail, getWeatherForTrail, refreshTrailWeather]);
 
   if (!trail) {
     return (
@@ -44,16 +85,22 @@ export default function TrailDetailScreen() {
   }
 
   const favorite = isFavorite(trail.id);
+  const offline = isTrailOffline(trail.id);
+  const liveWeather = getWeatherForTrail(trail);
+  const weather =
+    !liveWeather.isLive && offlineTrails[trail.id]?.weatherSnapshot
+      ? offlineTrails[trail.id].weatherSnapshot!
+      : liveWeather;
+  const isWeatherLoading = Boolean(loadingTrailIds[trail.id]);
+  const ratingSummary = getTrailRatingSummary(trail);
+  const userReviews = getReviewsForTrail(trail.id);
+  const distanceFromUserKm = getDistanceFromUserKm(trail);
 
-  const handleShare = async () => {
-    try {
-      await Share.share({
-        title: trail.title,
-        message: `Découvre la randonnée "${trail.title}" (${trail.distanceKm} km, +${trail.elevationGainM}m D+) sur TrailMap !`,
-      });
-    } catch (err) {
-      console.error('Erreur partage:', err);
-    }
+  const isThisTrailActive = activeSession?.trailId === trail.id;
+  const isAnotherTrailActive = Boolean(activeSession && activeSession.trailId !== trail.id);
+
+  const handleShare = () => {
+    shareTrail(trail, weather);
   };
 
   const handleOpenMaps = () => {
@@ -64,18 +111,112 @@ export default function TrailDetailScreen() {
     });
   };
 
-  const handleDownloadOffline = () => {
+  const handleToggleOffline = async () => {
+    if (offline) {
+      await removeOfflineTrail(trail.id);
+      Alert.alert(
+        'Cache supprimé',
+        `"${trail.title}" a été retiré de vos topos hors-ligne.`
+      );
+    } else {
+      await saveOfflineTrail(trail, weather);
+      Alert.alert(
+        'Topo enregistré hors-ligne ✓',
+        `"${trail.title}" et sa dernière météo (${weather.temp}°C) sont désormais sauvegardés localement.`
+      );
+    }
+  };
+
+  const handleStartTrail = async () => {
+    if (isAnotherTrailActive) {
+      Alert.alert(
+        'Une sortie est déjà en cours',
+        'Voulez-vous remplacer la sortie en cours par ce sentier ?',
+        [
+          { text: 'Annuler', style: 'cancel' },
+          {
+            text: 'Remplacer',
+            onPress: () => startHike(trail),
+          },
+        ]
+      );
+      return;
+    }
+    await startHike(trail);
+  };
+
+  const openFinishModal = () => {
+    const hasGps =
+      activeSession && activeSession.gpsPointsCount > 1 && activeSession.gpsDistanceKm >= 0.05;
+    setFinishDistanceInput(
+      hasGps ? activeSession!.gpsDistanceKm.toFixed(2) : String(trail.distanceKm)
+    );
+    setFinishNoteInput('');
+    setFinishModalVisible(true);
+  };
+
+  const handleConfirmFinish = async () => {
+    const parsedDist = parseFloat(finishDistanceInput.replace(',', '.'));
+    const validDist = !isNaN(parsedDist) && parsedDist > 0 ? parsedDist : trail.distanceKm;
+
+    const saved = await finishHike(trail, {
+      distanceKm: validDist,
+      note: finishNoteInput,
+    });
+    setFinishModalVisible(false);
+
+    if (saved) {
+      Alert.alert(
+        'Randonnée enregistrée ! 🏔️',
+        `${saved.distanceKm} km et +${saved.elevationGainM}m D+ ajoutés à vos statistiques réelles.`,
+        [
+          { text: 'Rester ici', style: 'cancel' },
+          { text: 'Voir mes stats', onPress: () => router.push('/(tabs)/stats') },
+        ]
+      );
+    }
+  };
+
+  const handleCancelActiveHike = () => {
     Alert.alert(
-      'Topo enregistré',
-      `Le tracé de "${trail.title}" ainsi que sa carte ont été sauvegardés en cache local pour consultation hors-ligne.`
+      'Annuler la sortie en cours ?',
+      'Le chronomètre et la trace en cours ne seront pas enregistrés.',
+      [
+        { text: 'Continuer', style: 'cancel' },
+        { text: 'Annuler la sortie', style: 'destructive', onPress: cancelHike },
+      ]
     );
   };
 
-  const handleStartTrail = () => {
-    Alert.alert(
-      'Bonne randonnée ! 🥾',
-      `Guidage GPS activé pour "${trail.title}". Pense à vérifier la météo et à emporter suffisamment d’eau.`
-    );
+  const handleSubmitReview = async () => {
+    if (reviewComment.trim().length < 3) {
+      Alert.alert('Avis trop court', 'Ajoutez un bref commentaire sur votre expérience.');
+      return;
+    }
+    await addReview(trail.id, {
+      authorName: reviewAuthor,
+      rating: reviewRating,
+      comment: reviewComment,
+    });
+    setReviewComment('');
+    setReviewAuthor('');
+    setReviewRating(5);
+    Alert.alert('Merci ! ⭐', 'Votre avis a été enregistré et la note du sentier mise à jour.');
+  };
+
+  const getGpsStatusText = () => {
+    switch (gpsStatus) {
+      case 'active':
+        return `GPS actif • ${(activeSession?.gpsDistanceKm ?? 0).toFixed(2)} km mesurés`;
+      case 'requesting':
+        return 'Connexion GPS en cours...';
+      case 'denied':
+        return 'Mode chrono (permission GPS refusée)';
+      case 'unavailable':
+        return 'Mode chrono (GPS indisponible)';
+      default:
+        return 'Suivi en cours';
+    }
   };
 
   return (
@@ -115,7 +256,7 @@ export default function TrailDetailScreen() {
           style={styles.container}
           contentContainerStyle={[
             styles.contentContainer,
-            { paddingBottom: 80 + Math.max(insets.bottom, 16) },
+            { paddingBottom: 90 + Math.max(insets.bottom, 16) },
           ]}
           showsVerticalScrollIndicator={false}
         >
@@ -130,6 +271,51 @@ export default function TrailDetailScreen() {
             </View>
           </View>
 
+          {/* Live Active Hike Card */}
+          {isThisTrailActive && activeSession && (
+            <View style={styles.liveTrackerCard}>
+              <View style={styles.liveTrackerTop}>
+                <View style={styles.liveBadge}>
+                  <View
+                    style={[
+                      styles.liveDot,
+                      activeSession.pausedAt !== null && { backgroundColor: '#f59e0b' },
+                    ]}
+                  />
+                  <Text style={styles.liveBadgeText}>
+                    {activeSession.pausedAt !== null ? 'EN PAUSE' : 'SORTIE EN COURS'}
+                  </Text>
+                </View>
+                <Pressable onPress={handleCancelActiveHike} hitSlop={8}>
+                  <Text style={styles.cancelTrackerText}>Abandonner</Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.liveTrackerBody}>
+                <View>
+                  <Text style={styles.liveTimer}>{formatTimer(activeElapsedSeconds)}</Text>
+                  <Text style={styles.liveGpsText}>{getGpsStatusText()}</Text>
+                </View>
+                <View style={styles.liveControls}>
+                  <Pressable
+                    style={styles.liveControlBtn}
+                    onPress={activeSession.pausedAt !== null ? resumeHike : pauseHike}
+                  >
+                    <Ionicons
+                      name={activeSession.pausedAt !== null ? 'play' : 'pause'}
+                      size={18}
+                      color={theme.colors.primaryDark}
+                    />
+                  </Pressable>
+                  <Pressable style={styles.liveFinishBtn} onPress={openFinishModal}>
+                    <Ionicons name="checkmark-circle" size={18} color={theme.colors.white} />
+                    <Text style={styles.liveFinishText}>Terminer</Text>
+                  </Pressable>
+                </View>
+              </View>
+            </View>
+          )}
+
           {/* Title & Region */}
           <View style={styles.mainInfoSection}>
             <View style={styles.locationRow}>
@@ -140,13 +326,36 @@ export default function TrailDetailScreen() {
             <Text style={styles.title}>{trail.title}</Text>
             <Text style={styles.subtitle}>{trail.subtitle}</Text>
 
-            {/* Rating */}
-            <View style={styles.ratingRow}>
-              <View style={styles.starsBox}>
-                <Ionicons name="star" size={16} color="#f59e0b" />
-                <Text style={styles.ratingScore}>{trail.rating}</Text>
+            {/* Rating + Share quick actions */}
+            <View style={styles.ratingAndShareRow}>
+              <View style={styles.ratingRow}>
+                <View style={styles.starsBox}>
+                  <Ionicons name="star" size={16} color="#f59e0b" />
+                  <Text style={styles.ratingScore}>{ratingSummary.rating}</Text>
+                </View>
+                <Text style={styles.reviewsCount}>
+                  {ratingSummary.reviewsCount} avis
+                </Text>
               </View>
-              <Text style={styles.reviewsCount}>Basé sur {trail.reviewsCount} avis de randonneurs</Text>
+
+              <View style={styles.quickShareGroup}>
+                <Pressable
+                  style={styles.quickSharePill}
+                  onPress={() => copyTrailLink(trail)}
+                  hitSlop={6}
+                >
+                  <Ionicons name="copy-outline" size={14} color={theme.colors.primaryDark} />
+                  <Text style={styles.quickShareText}>Copier GPS</Text>
+                </Pressable>
+                <Pressable
+                  style={styles.quickSharePill}
+                  onPress={handleShare}
+                  hitSlop={6}
+                >
+                  <Ionicons name="share-social-outline" size={14} color={theme.colors.primaryDark} />
+                  <Text style={styles.quickShareText}>Partager</Text>
+                </Pressable>
+              </View>
             </View>
           </View>
 
@@ -183,15 +392,23 @@ export default function TrailDetailScreen() {
             </View>
           </View>
 
-          {/* Weather Widget */}
-          <WeatherCard weather={trail.weather} />
+          {/* Live Weather Widget */}
+          <View style={styles.sectionHorizontalPad}>
+            <WeatherCard
+              weather={weather}
+              isLoading={isWeatherLoading}
+              onRefresh={() => refreshTrailWeather(trail)}
+            />
+          </View>
 
           {/* Elevation Profile Chart */}
-          <ElevationChart
-            profile={trail.elevationProfile}
-            elevationGainM={trail.elevationGainM}
-            elevationMaxM={trail.elevationMaxM}
-          />
+          <View style={styles.sectionHorizontalPad}>
+            <ElevationChart
+              profile={trail.elevationProfile}
+              elevationGainM={trail.elevationGainM}
+              elevationMaxM={trail.elevationMaxM}
+            />
+          </View>
 
           {/* Highlights */}
           <View style={styles.sectionCard}>
@@ -219,7 +436,6 @@ export default function TrailDetailScreen() {
             </View>
             <Text style={styles.descriptionText}>{trail.description}</Text>
 
-            {/* Author */}
             <View style={styles.authorRow}>
               <View style={styles.authorAvatar}>
                 <Ionicons name="person" size={16} color={theme.colors.primary} />
@@ -254,7 +470,10 @@ export default function TrailDetailScreen() {
               <Text style={styles.sectionTitle}>Coordonnées GPS du départ</Text>
             </View>
             <Text style={styles.coordsText}>
-              Latitude : {trail.coordinates.latitude.toFixed(4)}° N | Longitude : {trail.coordinates.longitude.toFixed(4)}° E
+              Lat : {trail.coordinates.latitude.toFixed(4)}° | Lon : {trail.coordinates.longitude.toFixed(4)}°
+              {distanceFromUserKm !== null
+                ? `  •  À ${distanceFromUserKm < 1 ? '<1' : Math.round(distanceFromUserKm)} km de vous`
+                : ''}
             </Text>
             <Pressable
               style={({ pressed }) => [styles.mapButton, pressed && styles.mapButtonPressed]}
@@ -264,27 +483,169 @@ export default function TrailDetailScreen() {
               <Text style={styles.mapButtonText}>Itinéraire vers le point de départ</Text>
             </Pressable>
           </View>
+
+          {/* User Reviews & Ratings */}
+          <View style={styles.sectionCard}>
+            <View style={styles.sectionHeader}>
+              <Ionicons name="chatbubbles-outline" size={18} color={theme.colors.primary} />
+              <Text style={styles.sectionTitle}>Avis des randonneurs</Text>
+            </View>
+
+            <View style={styles.reviewForm}>
+              <Text style={styles.reviewFormTitle}>Donner votre avis</Text>
+              <View style={styles.starsPicker}>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <Pressable key={star} onPress={() => setReviewRating(star)} hitSlop={6}>
+                    <Ionicons
+                      name={star <= reviewRating ? 'star' : 'star-outline'}
+                      size={24}
+                      color="#f59e0b"
+                    />
+                  </Pressable>
+                ))}
+              </View>
+              <TextInput
+                style={styles.reviewInput}
+                value={reviewAuthor}
+                onChangeText={setReviewAuthor}
+                placeholder="Votre prénom (optionnel)"
+                placeholderTextColor={theme.colors.textLight}
+              />
+              <TextInput
+                style={[styles.reviewInput, { minHeight: 60, textAlignVertical: 'top' }]}
+                value={reviewComment}
+                onChangeText={setReviewComment}
+                placeholder="Conditions du sentier, conseils..."
+                placeholderTextColor={theme.colors.textLight}
+                multiline
+              />
+              <Pressable style={styles.reviewSubmitBtn} onPress={handleSubmitReview}>
+                <Text style={styles.reviewSubmitText}>Publier mon avis</Text>
+              </Pressable>
+            </View>
+
+            {userReviews.length > 0 && (
+              <View style={styles.reviewsList}>
+                {userReviews.map((rev) => (
+                  <View key={rev.id} style={styles.reviewItem}>
+                    <View style={styles.reviewItemHeader}>
+                      <Text style={styles.reviewAuthor}>{rev.authorName}</Text>
+                      <View style={styles.reviewStarsRow}>
+                        <Ionicons name="star" size={13} color="#f59e0b" />
+                        <Text style={styles.reviewScoreText}>{rev.rating}/5</Text>
+                      </View>
+                    </View>
+                    <Text style={styles.reviewCommentText}>{rev.comment}</Text>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
         </ScrollView>
 
         {/* Floating Bottom Action Bar */}
         <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 12) }]}>
           <Pressable
-            style={({ pressed }) => [styles.secondaryActionBtn, pressed && styles.actionBtnPressed]}
-            onPress={handleDownloadOffline}
+            style={({ pressed }) => [
+              styles.secondaryActionBtn,
+              offline && styles.offlineActiveBtn,
+              pressed && styles.actionBtnPressed,
+            ]}
+            onPress={handleToggleOffline}
           >
-            <Ionicons name="download-outline" size={20} color={theme.colors.text} />
-            <Text style={styles.secondaryActionText}>Hors-ligne</Text>
+            <Ionicons
+              name={offline ? 'cloud-done' : 'download-outline'}
+              size={20}
+              color={offline ? theme.colors.primaryDark : theme.colors.text}
+            />
+            <Text
+              style={[
+                styles.secondaryActionText,
+                offline && { color: theme.colors.primaryDark },
+              ]}
+            >
+              {offline ? 'Enregistré' : 'Hors-ligne'}
+            </Text>
           </Pressable>
 
-          <Pressable
-            style={({ pressed }) => [styles.primaryActionBtn, pressed && styles.actionBtnPressed]}
-            onPress={handleStartTrail}
-          >
-            <Ionicons name="footsteps" size={20} color={theme.colors.white} />
-            <Text style={styles.primaryActionText}>Démarrer la rando</Text>
-          </Pressable>
+          {isThisTrailActive && activeSession ? (
+            <Pressable
+              style={({ pressed }) => [
+                styles.primaryActionBtn,
+                { backgroundColor: theme.colors.accent },
+                pressed && styles.actionBtnPressed,
+              ]}
+              onPress={openFinishModal}
+            >
+              <Ionicons name="flag" size={20} color={theme.colors.white} />
+              <Text style={styles.primaryActionText}>
+                Terminer ({formatTimer(activeElapsedSeconds)})
+              </Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              style={({ pressed }) => [styles.primaryActionBtn, pressed && styles.actionBtnPressed]}
+              onPress={handleStartTrail}
+            >
+              <Ionicons name="footsteps" size={20} color={theme.colors.white} />
+              <Text style={styles.primaryActionText}>Démarrer la rando</Text>
+            </Pressable>
+          )}
         </View>
       </View>
+
+      {/* Modal de validation fin de randonnée */}
+      <Modal
+        visible={finishModalVisible}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setFinishModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Terminer la randonnée</Text>
+              <Pressable onPress={() => setFinishModalVisible(false)} hitSlop={8}>
+                <Ionicons name="close" size={24} color={theme.colors.text} />
+              </Pressable>
+            </View>
+
+            <View style={styles.summaryPill}>
+              <Ionicons name="time-outline" size={18} color={theme.colors.primaryDark} />
+              <Text style={styles.summaryPillText}>
+                Durée mesurée : {formatTimer(activeElapsedSeconds)}
+              </Text>
+            </View>
+
+            <Text style={styles.modalLabel}>Distance parcourue (km)</Text>
+            <TextInput
+              style={styles.modalInput}
+              value={finishDistanceInput}
+              onChangeText={setFinishDistanceInput}
+              keyboardType="decimal-pad"
+            />
+            <Text style={styles.modalHint}>
+              {activeSession && activeSession.gpsDistanceKm >= 0.05
+                ? `Mesurée par GPS : ${activeSession.gpsDistanceKm.toFixed(2)} km`
+                : `Pré-remplie avec la distance du topo (${trail.distanceKm} km) si test en intérieur.`}
+            </Text>
+
+            <Text style={styles.modalLabel}>Note sur la sortie (optionnel)</Text>
+            <TextInput
+              style={[styles.modalInput, { minHeight: 64, textAlignVertical: 'top' }]}
+              value={finishNoteInput}
+              onChangeText={setFinishNoteInput}
+              placeholder="Ex : Très belle météo, vue dégagée"
+              multiline
+            />
+
+            <Pressable style={styles.modalConfirmBtn} onPress={handleConfirmFinish}>
+              <Ionicons name="checkmark-circle" size={18} color={theme.colors.white} />
+              <Text style={styles.modalConfirmText}>Enregistrer dans mes statistiques</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </>
   );
 }
@@ -299,6 +660,9 @@ const styles = StyleSheet.create({
   },
   contentContainer: {
     paddingBottom: 110,
+  },
+  sectionHorizontalPad: {
+    paddingHorizontal: theme.spacing.md,
   },
   headerRightRow: {
     flexDirection: 'row',
@@ -338,6 +702,83 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
   },
+  liveTrackerCard: {
+    backgroundColor: theme.colors.primaryDark,
+    marginHorizontal: theme.spacing.md,
+    marginTop: theme.spacing.md,
+    borderRadius: theme.radius.lg,
+    padding: 14,
+  },
+  liveTrackerTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  liveBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  liveDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#4ade80',
+  },
+  liveBadgeText: {
+    color: '#bbf7d0',
+    fontSize: 11,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  cancelTrackerText: {
+    color: '#fecaca',
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  liveTrackerBody: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  liveTimer: {
+    fontSize: 28,
+    fontWeight: '800',
+    color: theme.colors.white,
+  },
+  liveGpsText: {
+    fontSize: 12,
+    color: '#dcfce7',
+    marginTop: 2,
+  },
+  liveControls: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  liveControlBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: theme.colors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  liveFinishBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: theme.colors.accent,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: theme.radius.full,
+  },
+  liveFinishText: {
+    color: theme.colors.white,
+    fontSize: 12,
+    fontWeight: '800',
+  },
   mainInfoSection: {
     padding: theme.spacing.md,
     backgroundColor: theme.colors.surface,
@@ -367,6 +808,13 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     marginBottom: 12,
   },
+  ratingAndShareRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 8,
+  },
   ratingRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -389,6 +837,25 @@ const styles = StyleSheet.create({
   reviewsCount: {
     fontSize: 12,
     color: theme.colors.textMuted,
+  },
+  quickShareGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  quickSharePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: theme.colors.primaryLight,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: theme.radius.full,
+  },
+  quickShareText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: theme.colors.primaryDark,
   },
   metricsBanner: {
     flexDirection: 'row',
@@ -508,6 +975,7 @@ const styles = StyleSheet.create({
   gearText: {
     fontSize: 13,
     color: theme.colors.text,
+    flex: 1,
   },
   coordsText: {
     fontSize: 12,
@@ -532,6 +1000,77 @@ const styles = StyleSheet.create({
     color: theme.colors.white,
     fontWeight: '700',
     fontSize: 13,
+  },
+  reviewForm: {
+    gap: 10,
+    backgroundColor: theme.colors.surfaceSubtle,
+    padding: 12,
+    borderRadius: theme.radius.md,
+  },
+  reviewFormTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: theme.colors.text,
+  },
+  starsPicker: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  reviewInput: {
+    backgroundColor: theme.colors.surface,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.sm,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 13,
+    color: theme.colors.text,
+  },
+  reviewSubmitBtn: {
+    backgroundColor: theme.colors.primary,
+    paddingVertical: 10,
+    borderRadius: theme.radius.full,
+    alignItems: 'center',
+  },
+  reviewSubmitText: {
+    color: theme.colors.white,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  reviewsList: {
+    marginTop: 12,
+    gap: 10,
+  },
+  reviewItem: {
+    backgroundColor: theme.colors.surfaceSubtle,
+    padding: 10,
+    borderRadius: theme.radius.md,
+  },
+  reviewItemHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  reviewAuthor: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: theme.colors.text,
+  },
+  reviewStarsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+  },
+  reviewScoreText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#b45309',
+  },
+  reviewCommentText: {
+    fontSize: 13,
+    color: theme.colors.text,
+    lineHeight: 18,
   },
   bottomBar: {
     position: 'absolute',
@@ -562,6 +1101,10 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: theme.colors.border,
     gap: 6,
+  },
+  offlineActiveBtn: {
+    backgroundColor: theme.colors.primaryLight,
+    borderColor: '#86efac',
   },
   secondaryActionText: {
     fontSize: 13,
@@ -622,5 +1165,82 @@ const styles = StyleSheet.create({
     color: theme.colors.white,
     fontWeight: '700',
     fontSize: 14,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.5)',
+    justifyContent: 'flex-end',
+  },
+  modalCard: {
+    backgroundColor: theme.colors.surface,
+    borderTopLeftRadius: theme.radius.xl,
+    borderTopRightRadius: theme.radius.xl,
+    padding: theme.spacing.lg,
+    paddingBottom: 32,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 14,
+  },
+  modalTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: theme.colors.text,
+  },
+  summaryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: theme.colors.primaryLight,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: theme.radius.md,
+    marginBottom: 14,
+  },
+  summaryPillText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: theme.colors.primaryDark,
+  },
+  modalLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: theme.colors.textMuted,
+    marginBottom: 6,
+    marginTop: 8,
+  },
+  modalInput: {
+    backgroundColor: theme.colors.surfaceSubtle,
+    borderWidth: 1,
+    borderColor: theme.colors.border,
+    borderRadius: theme.radius.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: theme.colors.text,
+    fontWeight: '600',
+  },
+  modalHint: {
+    fontSize: 11,
+    color: theme.colors.textMuted,
+    marginTop: 4,
+    marginBottom: 6,
+  },
+  modalConfirmBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: theme.colors.primary,
+    borderRadius: theme.radius.full,
+    paddingVertical: 14,
+    marginTop: 18,
+  },
+  modalConfirmText: {
+    color: theme.colors.white,
+    fontSize: 14,
+    fontWeight: '800',
   },
 });

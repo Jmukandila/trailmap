@@ -4,14 +4,16 @@ import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { theme } from '../../constants/theme';
 import { useFavorites } from '../../context/FavoritesContext';
+import { useTrailActivity } from '../../context/TrailActivityContext';
 
 export default function TabLayout() {
   const insets = useSafeAreaInsets();
   const { favoritesCount } = useFavorites();
+  const { stats } = useTrailActivity();
 
   const bottomInset = insets.bottom;
-  const bottomPadding = bottomInset > 0 ? bottomInset : 10;
-  const tabHeight = 56 + bottomPadding;
+  const bottomPadding = Math.max(bottomInset, 10);
+  const tabHeight = 64 + bottomPadding;
 
   return (
     <Tabs
@@ -25,14 +27,15 @@ export default function TabLayout() {
           height: tabHeight,
           paddingBottom: bottomPadding,
           paddingTop: 6,
+          elevation: 8,
+        },
+        tabBarItemStyle: {
+          justifyContent: 'center',
+          paddingVertical: 2,
         },
         tabBarLabelStyle: {
-          fontSize: 12,
-          fontWeight: '600',
-          marginBottom: 2,
-        },
-        tabBarIconStyle: {
-          marginTop: 2,
+          fontSize: 11,
+          fontWeight: '700',
         },
         headerStyle: {
           backgroundColor: theme.colors.surface,
@@ -75,6 +78,27 @@ export default function TabLayout() {
             <Ionicons
               name={focused ? 'heart' : 'heart-outline'}
               size={24}
+              color={color as string}
+            />
+          ),
+        }}
+      />
+      <Tabs.Screen
+        name="stats"
+        options={{
+          title: 'Statistiques',
+          headerTitle: 'Activité & Stats 📊',
+          tabBarBadge: stats.totalHikes > 0 ? stats.totalHikes : undefined,
+          tabBarBadgeStyle: {
+            backgroundColor: theme.colors.primary,
+            color: theme.colors.white,
+            fontSize: 11,
+            fontWeight: '700',
+          },
+          tabBarIcon: ({ color, focused }) => (
+            <Ionicons
+              name={focused ? 'stats-chart' : 'stats-chart-outline'}
+              size={22}
               color={color as string}
             />
           ),
